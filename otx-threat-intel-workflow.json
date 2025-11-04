@@ -1,0 +1,132 @@
+{
+  "name": "OTX Threat Intel Alerts with KQL",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 6
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Cron Trigger",
+      "type": "n8n-nodes-base.cron",
+      "typeVersion": 1,
+      "position": [240, 480],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://otx.alienvault.com/api/v1/pulses/subscribed",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-OTX-API-KEY",
+              "value": "={{ $env.OTX_API_KEY }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "otx-http-request",
+      "name": "Fetch OTX IOCs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse OTX IOCs and generate KQL queries\nconst items = $input.all();\n\n// Collect all IOCs from pulses\nconst allIOCs = [];\nconst iocMap = new Map(); // For deduplication\n\nfor (const item of items) {\n  const data = item.json;\n  \n  if (data.results && Array.isArray(data.results)) {\n    for (const pulse of data.results) {\n      const pulseName = pulse.name || 'Unknown';\n      const pulseId = pulse.id || '';\n      const created = pulse.created || new Date().toISOString();\n      const modified = pulse.modified || created;\n      \n      // Extract IOCs from indicators\n      if (pulse.indicators && Array.isArray(pulse.indicators)) {\n        for (const indicator of pulse.indicators) {\n          const iocType = indicator.type || '';\n          const iocValue = indicator.indicator || '';\n          \n          // Skip if empty or already seen\n          if (!iocValue || iocMap.has(iocValue)) {\n            continue;\n          }\n          \n          // Generate KQL query based on IOC type\n          let kqlQuery = '';\n          \n          switch (iocType.toLowerCase()) {\n            case 'ipv4':\n            case 'ipv6':\n              kqlQuery = `SecurityEvent | where RemoteIP == \"${iocValue}\" | project TimeGenerated, Computer, Account, Activity`;\n              break;\n            case 'domain':\n            case 'hostname':\n              kqlQuery = `DeviceNetworkEvents | where RemoteUrl contains \"${iocValue}\" | project TimeGenerated, DeviceName, RemoteUrl, RemoteIP`;\n              break;\n            case 'filehash-sha256':\n              kqlQuery = `DeviceFileEvents | where SHA256 == \"${iocValue}\" | project TimeGenerated, DeviceName, FileName, FolderPath`;\n              break;\n            case 'filehash-md5':\n              kqlQuery = `DeviceFileEvents | where MD5 == \"${iocValue}\" | project TimeGenerated, DeviceName, FileName, FolderPath`;\n              break;\n            case 'filehash-sha1':\n              kqlQuery = `DeviceFileEvents | where SHA1 == \"${iocValue}\" | project TimeGenerated, DeviceName, FileName, FolderPath`;\n              break;\n            case 'url':\n              kqlQuery = `DeviceNetworkEvents | where RemoteUrl == \"${iocValue}\" | project TimeGenerated, DeviceName, RemoteUrl, RemoteIP`;\n              break;\n            default:\n              kqlQuery = `// IOC type: ${iocType} - Manual KQL query needed`;\n          }\n          \n          const iocEntry = {\n            type: iocType,\n            value: iocValue,\n            source: pulseName,\n            pulseId: pulseId,\n            firstSeen: created,\n            modified: modified,\n            kqlQuery: kqlQuery\n          };\n          \n          allIOCs.push(iocEntry);\n          iocMap.set(iocValue, true);\n        }\n      }\n    }\n  }\n}\n\n// Sort by modified date (newest first)\nallIOCs.sort((a, b) => {\n  const dateA = new Date(a.modified);\n  const dateB = new Date(b.modified);\n  return dateB - dateA;\n});\n\n// Limit to 25 IOCs\nconst limitedIOCs = allIOCs.slice(0, 25);\n\n// Count IOCs by type\nconst typeCounts = {};\nlimitedIOCs.forEach(ioc => {\n  typeCounts[ioc.type] = (typeCounts[ioc.type] || 0) + 1;\n});\n\n// Generate summary stats\nconst totalIOCs = allIOCs.length;\nconst displayedIOCs = limitedIOCs.length;\nconst timestamp = new Date().toISOString();\n\n// Build Slack blocks\nconst slackBlocks = [];\n\n// Header block\nslackBlocks.push({\n  type: 'header',\n  text: {\n    type: 'plain_text',\n    text: '🔔 OTX Threat Intel Alert'\n  }\n});\n\n// Summary section\nconst typeSummary = Object.entries(typeCounts)\n  .map(([type, count]) => `• *${type}*: ${count}`)\n  .join('\\n');\n\nconst summaryText = `*Threat Intel Summary*\\n\\n` +\n  `Total IOCs: *${totalIOCs}*\\n` +\n  `Displayed: *${displayedIOCs}*\\n` +\n  `Timestamp: ${new Date(timestamp).toLocaleString()}\\n\\n` +\n  `*IOC Types:*\\n${typeSummary}`;\n\nslackBlocks.push({\n  type: 'section',\n  text: {\n    type: 'mrkdwn',\n    text: summaryText\n  }\n});\n\nslackBlocks.push({ type: 'divider' });\n\n// IOCs section\nif (limitedIOCs.length === 0) {\n  slackBlocks.push({\n    type: 'section',\n    text: {\n      type: 'mrkdwn',\n      text: '*No new IOCs found.*'\n    }\n  });\n} else {\n  // Group by type for better organization\n  const groupedByType = {};\n  limitedIOCs.forEach(ioc => {\n    if (!groupedByType[ioc.type]) {\n      groupedByType[ioc.type] = [];\n    }\n    groupedByType[ioc.type].push(ioc);\n  });\n  \n  // Add each IOC with its KQL query\n  for (const [type, iocs] of Object.entries(groupedByType)) {\n    slackBlocks.push({\n      type: 'section',\n      text: {\n        type: 'mrkdwn',\n        text: `*${type}* (${iocs.length} IOCs)`\n      }\n    });\n    \n    iocs.forEach((ioc, idx) => {\n      const iocText = `*${idx + 1}. ${ioc.value}*\\n` +\n        `Source: ${ioc.source}\\n` +\n        `First Seen: ${new Date(ioc.firstSeen).toLocaleString()}\\n` +\n        `\\`\\`\\`${ioc.kqlQuery}\\`\\`\\``;\n      \n      slackBlocks.push({\n        type: 'section',\n        text: {\n          type: 'mrkdwn',\n          text: iocText\n        }\n      });\n    });\n  }\n}\n\n// Footer\nslackBlocks.push({ type: 'divider' });\nslackBlocks.push({\n  type: 'context',\n  elements: [{\n    type: 'mrkdwn',\n    text: `Generated: ${new Date().toLocaleString()}`\n  }]\n});\n\nreturn [{\n  json: {\n    blocks: slackBlocks,\n    summary: summaryText,\n    iocCount: totalIOCs,\n    displayedCount: displayedIOCs,\n    timestamp: timestamp,\n    typeCounts: typeCounts,\n    iocs: limitedIOCs\n  }\n}];"
+      },
+      "id": "parse-and-generate-kql",
+      "name": "Parse IOCs & Generate KQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ blocks: $json.blocks }) }}",
+        "options": {}
+      },
+      "id": "slack-webhook",
+      "name": "Send to Slack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [900, 300]
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Fetch OTX IOCs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cron Trigger": {
+      "main": [
+        [
+          {
+            "node": "Fetch OTX IOCs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch OTX IOCs": {
+      "main": [
+        [
+          {
+            "node": "Parse IOCs & Generate KQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse IOCs & Generate KQL": {
+      "main": [
+        [
+          {
+            "node": "Send to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 0,
+  "updatedAt": "2024-01-01T00:00:00.000Z",
+  "versionId": "1"
+}
